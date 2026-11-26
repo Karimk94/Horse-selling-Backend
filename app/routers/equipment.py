@@ -24,8 +24,23 @@ from app.schemas import (
     EquipmentImageResponse,
     AdminRejectListingRequest,
 )
+from app.services.listing_lifecycle import (
+    list_admin_listings_page,
+    mark_listing_sold,
+    reopen_sold_listing,
+    restore_deleted_listing,
+    soft_delete_listing,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["Equipment"])
+
+
+def _equipment_load_options():
+    return [
+        selectinload(EquipmentListing.owner).selectinload(User.profile),
+        selectinload(EquipmentListing.category),
+        selectinload(EquipmentListing.images),
+    ]
 
 
 def _format_equipment_response(item: EquipmentListing) -> EquipmentResponse:
@@ -104,7 +119,7 @@ async def list_equipment(
     if status_filter:
         query = query.where(EquipmentListing.status == status_filter)
     elif not show_all_statuses:
-        query = query.where(EquipmentListing.status == "approved")
+        query = query.where(EquipmentListing.status.in_(["approved", "sold"]))
 
     if owner_id:
         query = query.where(EquipmentListing.owner_id == owner_id)
@@ -162,13 +177,8 @@ async def get_equipment(
 ):
     query = (
         select(EquipmentListing)
-        .options(
-            selectinload(EquipmentListing.owner).selectinload(User.profile),
-            selectinload(EquipmentListing.category),
-            selectinload(EquipmentListing.images),
-        )
+        .options(*_equipment_load_options())
         .where(EquipmentListing.id == equipment_id)
-        .where(EquipmentListing.deleted_at.is_(None))
     )
     result = await db.execute(query)
     item = result.scalar_one_or_none()
@@ -178,7 +188,10 @@ async def get_equipment(
     is_owner = current_user and current_user.id == item.owner_id
     is_admin = current_user and current_user.role == UserRole.ADMIN
 
-    if item.status != "approved" and not is_owner and not is_admin:
+    if item.deleted_at is not None and not is_owner and not is_admin:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Equipment listing not found")
+
+    if item.status not in ["approved", "sold"] and not is_owner and not is_admin:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Equipment listing not found")
 
     return _format_equipment_response(item)
@@ -328,26 +341,121 @@ async def update_equipment(
     return _format_equipment_response(updated_item)
 
 
+@router.post("/equipment/{equipment_id}/mark-sold", response_model=EquipmentResponse, summary="Mark equipment listing as sold (owner or admin)")
+async def mark_equipment_sold(
+    equipment_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    item = await mark_listing_sold(
+        db=db,
+        model=EquipmentListing,
+        listing_id=equipment_id,
+        owner_attr="owner_id",
+        options=_equipment_load_options(),
+        current_user=current_user,
+        not_found_detail="Equipment listing not found",
+    )
+    return _format_equipment_response(item)
+
+
+@router.post("/equipment/{equipment_id}/reopen", response_model=EquipmentResponse, summary="Reopen a sold equipment listing (owner or admin)")
+async def reopen_equipment(
+    equipment_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    item = await reopen_sold_listing(
+        db=db,
+        model=EquipmentListing,
+        listing_id=equipment_id,
+        owner_attr="owner_id",
+        options=_equipment_load_options(),
+        current_user=current_user,
+        not_found_detail="Equipment listing not found",
+    )
+    return _format_equipment_response(item)
+
+
+@router.post("/equipment/{equipment_id}/restore", response_model=EquipmentResponse, summary="Restore a soft-deleted equipment listing (owner or admin)")
+async def restore_equipment(
+    equipment_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    item = await restore_deleted_listing(
+        db=db,
+        model=EquipmentListing,
+        listing_id=equipment_id,
+        owner_attr="owner_id",
+        options=_equipment_load_options(),
+        current_user=current_user,
+        not_found_detail="Equipment listing not found",
+    )
+    return _format_equipment_response(item)
+
+
 @router.delete("/equipment/{equipment_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Soft-delete equipment listing")
 async def delete_equipment(
     equipment_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    stmt = select(EquipmentListing).where(EquipmentListing.id == equipment_id).where(EquipmentListing.deleted_at.is_(None))
-    item = (await db.execute(stmt)).scalar_one_or_none()
-    if not item:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Equipment listing not found")
-
-    if item.owner_id != current_user.id and current_user.role != UserRole.ADMIN:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to delete this listing")
-
-    item.deleted_at = datetime.now(timezone.utc)
-    await db.commit()
+    await soft_delete_listing(
+        db,
+        EquipmentListing,
+        equipment_id,
+        "owner_id",
+        current_user,
+        not_found_detail="Equipment listing not found",
+    )
     return None
 
 
 # ── Admin Moderation ─────────────────────────────────────────────────────────
+
+
+@router.get("/admin/equipment", response_model=EquipmentListResponse, summary="List all non-deleted equipment listings (Admin)")
+async def admin_list_equipment(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+):
+    total, items = await list_admin_listings_page(
+        db,
+        EquipmentListing,
+        _equipment_load_options(),
+        status_filter=status_filter,
+        skip=skip,
+        limit=limit,
+    )
+    return EquipmentListResponse(
+        total=total,
+        items=[_format_equipment_response(item) for item in items],
+    )
+
+
+@router.get("/admin/equipment/deleted", response_model=EquipmentListResponse, summary="List soft-deleted equipment listings (Admin)")
+async def admin_list_deleted_equipment(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+):
+    total, items = await list_admin_listings_page(
+        db,
+        EquipmentListing,
+        _equipment_load_options(),
+        deleted_only=True,
+        skip=skip,
+        limit=limit,
+    )
+    return EquipmentListResponse(
+        total=total,
+        items=[_format_equipment_response(item) for item in items],
+    )
 
 
 @router.get("/admin/equipment/pending", response_model=EquipmentListResponse, summary="List pending equipment listings (Admin)")

@@ -213,6 +213,31 @@ async def update_horse(horse_id: uuid.UUID, body: HorseUpdateRequest, db: AsyncS
     return horse
 
 
+@router.post("/horses/{horse_id}/mark-sold", response_model=HorseResponse, summary="Mark a horse listing as sold (owner or admin)")
+async def mark_horse_sold(horse_id: uuid.UUID, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user), idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None):
+    action = f"horse:{horse_id}:mark-sold"
+    replay = await get_idempotent_replay(db, current_user.id, action, idempotency_key)
+    if replay is not None: return replay
+    result = await db.execute(select(Horse).where(Horse.id == horse_id).options(selectinload(Horse.owner).selectinload(User.profile), selectinload(Horse.images)))
+    horse = result.scalar_one_or_none()
+    if not horse: raise HTTPException(status_code=404, detail="Listing not found")
+    if horse.owner_id != current_user.id and current_user.role != UserRole.ADMIN: raise HTTPException(status_code=403, detail="Not authorized to mark this listing as sold")
+    if horse.deleted_at is not None: raise HTTPException(status_code=400, detail="Deleted listings cannot be marked as sold")
+    if horse.status == "sold":
+        payload = HorseResponse.model_validate(horse).model_dump(mode="json")
+        await finalize_idempotent_replay(db, current_user.id, action, idempotency_key, payload)
+        return horse
+    if horse.status != "approved": raise HTTPException(status_code=400, detail="Only approved listings can be marked as sold")
+    horse.status = "sold"
+    db.add(horse)
+    db.add(ListingReview(horse_id=horse.id, admin_id=current_user.id, action="mark_sold", reason="marked_sold"))
+    payload = HorseResponse.model_validate(horse).model_dump(mode="json")
+    await store_idempotent_replay(db, current_user.id, action, idempotency_key, payload)
+    await db.commit()
+    await db.refresh(horse)
+    return horse
+
+
 @router.post("/horses/{horse_id}/reopen", response_model=HorseResponse, summary="Reopen a sold horse listing")
 async def reopen_horse_listing(horse_id: uuid.UUID, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user), idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None):
     action = f"horse:{horse_id}:reopen"

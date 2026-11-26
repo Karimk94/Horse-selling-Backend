@@ -25,8 +25,23 @@ from app.schemas import (
     ServiceInquiryResponse,
     AdminRejectListingRequest,
 )
+from app.services.listing_lifecycle import (
+    list_admin_listings_page,
+    mark_listing_sold,
+    reopen_sold_listing,
+    restore_deleted_listing,
+    soft_delete_listing,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["Services"])
+
+
+def _service_load_options():
+    return [
+        selectinload(ServiceListing.provider).selectinload(User.profile),
+        selectinload(ServiceListing.category),
+        selectinload(ServiceListing.images),
+    ]
 
 
 def _format_service_response(item: ServiceListing) -> ServiceResponse:
@@ -101,7 +116,7 @@ async def list_services(
     if status_filter:
         query = query.where(ServiceListing.status == status_filter)
     elif not show_all_statuses:
-        query = query.where(ServiceListing.status == "approved")
+        query = query.where(ServiceListing.status.in_(["approved", "sold"]))
 
     if provider_id:
         query = query.where(ServiceListing.provider_id == provider_id)
@@ -160,13 +175,8 @@ async def get_service(
 ):
     query = (
         select(ServiceListing)
-        .options(
-            selectinload(ServiceListing.provider).selectinload(User.profile),
-            selectinload(ServiceListing.category),
-            selectinload(ServiceListing.images),
-        )
+        .options(*_service_load_options())
         .where(ServiceListing.id == service_id)
-        .where(ServiceListing.deleted_at.is_(None))
     )
     result = await db.execute(query)
     item = result.scalar_one_or_none()
@@ -176,7 +186,10 @@ async def get_service(
     is_provider = current_user and current_user.id == item.provider_id
     is_admin = current_user and current_user.role == UserRole.ADMIN
 
-    if item.status != "approved" and not is_provider and not is_admin:
+    if item.deleted_at is not None and not is_provider and not is_admin:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service listing not found")
+
+    if item.status not in ["approved", "sold"] and not is_provider and not is_admin:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service listing not found")
 
     return _format_service_response(item)
@@ -317,22 +330,74 @@ async def update_service(
     return _format_service_response(updated_item)
 
 
+@router.post("/services/{service_id}/mark-sold", response_model=ServiceResponse, summary="Mark service listing as sold (provider or admin)")
+async def mark_service_sold(
+    service_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    item = await mark_listing_sold(
+        db=db,
+        model=ServiceListing,
+        listing_id=service_id,
+        owner_attr="provider_id",
+        options=_service_load_options(),
+        current_user=current_user,
+        not_found_detail="Service listing not found",
+    )
+    return _format_service_response(item)
+
+
+@router.post("/services/{service_id}/reopen", response_model=ServiceResponse, summary="Reopen a sold service listing (provider or admin)")
+async def reopen_service(
+    service_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    item = await reopen_sold_listing(
+        db=db,
+        model=ServiceListing,
+        listing_id=service_id,
+        owner_attr="provider_id",
+        options=_service_load_options(),
+        current_user=current_user,
+        not_found_detail="Service listing not found",
+    )
+    return _format_service_response(item)
+
+
+@router.post("/services/{service_id}/restore", response_model=ServiceResponse, summary="Restore a soft-deleted service listing (provider or admin)")
+async def restore_service(
+    service_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    item = await restore_deleted_listing(
+        db=db,
+        model=ServiceListing,
+        listing_id=service_id,
+        owner_attr="provider_id",
+        options=_service_load_options(),
+        current_user=current_user,
+        not_found_detail="Service listing not found",
+    )
+    return _format_service_response(item)
+
+
 @router.delete("/services/{service_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Soft-delete service listing")
 async def delete_service(
     service_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    stmt = select(ServiceListing).where(ServiceListing.id == service_id).where(ServiceListing.deleted_at.is_(None))
-    item = (await db.execute(stmt)).scalar_one_or_none()
-    if not item:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service listing not found")
-
-    if item.provider_id != current_user.id and current_user.role != UserRole.ADMIN:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to delete this listing")
-
-    item.deleted_at = datetime.now(timezone.utc)
-    await db.commit()
+    await soft_delete_listing(
+        db,
+        ServiceListing,
+        service_id,
+        "provider_id",
+        current_user,
+        not_found_detail="Service listing not found",
+    )
     return None
 
 
@@ -350,6 +415,8 @@ async def create_service_inquiry(
     service = (await db.execute(stmt)).scalar_one_or_none()
     if not service:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service listing not found")
+    if service.status != "approved":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Service listing is not available for inquiries")
 
     inquiry = ServiceInquiry(
         service_id=service.id,
@@ -413,6 +480,49 @@ async def list_service_inquiries(
 
 
 # ── Admin Moderation ─────────────────────────────────────────────────────────
+
+
+@router.get("/admin/services", response_model=ServiceListResponse, summary="List all non-deleted service listings (Admin)")
+async def admin_list_services(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+):
+    total, items = await list_admin_listings_page(
+        db,
+        ServiceListing,
+        _service_load_options(),
+        status_filter=status_filter,
+        skip=skip,
+        limit=limit,
+    )
+    return ServiceListResponse(
+        total=total,
+        items=[_format_service_response(item) for item in items],
+    )
+
+
+@router.get("/admin/services/deleted", response_model=ServiceListResponse, summary="List soft-deleted service listings (Admin)")
+async def admin_list_deleted_services(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+):
+    total, items = await list_admin_listings_page(
+        db,
+        ServiceListing,
+        _service_load_options(),
+        deleted_only=True,
+        skip=skip,
+        limit=limit,
+    )
+    return ServiceListResponse(
+        total=total,
+        items=[_format_service_response(item) for item in items],
+    )
 
 
 @router.get("/admin/services/pending", response_model=ServiceListResponse, summary="List pending service listings (Admin)")

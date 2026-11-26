@@ -1868,6 +1868,105 @@ async def update_horse(
 
 
 @app.post(
+    "/api/v1/horses/{horse_id}/mark-sold",
+    response_model=HorseResponse,
+    tags=["Horses"],
+    summary="Mark a horse listing as sold (owner or admin)",
+)
+async def mark_horse_sold(
+    horse_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+):
+    action = f"horse:{horse_id}:mark-sold"
+    replay = await get_idempotent_replay(db, current_user.id, action, idempotency_key)
+    if replay is not None:
+        return replay
+
+    result = await db.execute(
+        select(Horse)
+        .where(Horse.id == horse_id)
+        .options(
+            selectinload(Horse.owner).selectinload(User.profile),
+            selectinload(Horse.images),
+        )
+    )
+    horse = result.scalar_one_or_none()
+
+    if not horse:
+        raise HTTPException(status_code=404, detail="Listing not found")
+
+    if horse.owner_id != current_user.id and current_user.role != UserRole.ADMIN:
+        raise HTTPException(status_code=403, detail="Not authorized to mark this listing as sold")
+
+    if horse.deleted_at is not None:
+        raise HTTPException(status_code=400, detail="Deleted listings cannot be marked as sold")
+
+    if horse.status == "sold":
+        payload = HorseResponse.model_validate(horse).model_dump(mode="json")
+        await finalize_idempotent_replay(db, current_user.id, action, idempotency_key, payload)
+        return horse
+
+    if horse.status != "approved":
+        raise HTTPException(status_code=400, detail="Only approved listings can be marked as sold")
+
+    horse.status = "sold"
+    review = ListingReview(
+        horse_id=horse.id,
+        admin_id=current_user.id,
+        action="mark_sold",
+        reason="marked_sold",
+    )
+    db.add(horse)
+    db.add(review)
+
+    open_offers_result = await db.execute(
+        select(Offer)
+        .where(
+            Offer.horse_id == horse.id,
+            Offer.status.in_([OfferStatus.PENDING, OfferStatus.COUNTERED]),
+        )
+        .options(selectinload(Offer.buyer))
+    )
+    open_offers = open_offers_result.scalars().all()
+    for offer in open_offers:
+        await persist_offer_transition(
+            db=db,
+            offer=offer,
+            to_status=OfferStatus.CANCELLED,
+            actor="system",
+            changed_by_user_id=None,
+            response_message="Listing marked as sold",
+            commit=False,
+            refresh=False,
+        )
+
+    payload = HorseResponse.model_validate(horse).model_dump(mode="json")
+    await store_idempotent_replay(db, current_user.id, action, idempotency_key, payload)
+    await db.commit()
+    await db.refresh(horse)
+
+    for offer in open_offers:
+        buyer = getattr(offer, "buyer", None)
+        if not buyer:
+            continue
+        await notify_offer_participant(
+            db=db,
+            target_user=buyer,
+            horse=horse,
+            offer=offer,
+            event_type="listing_sold",
+            title_en="Listing sold",
+            body_en=f"{horse.title} has been marked as sold.",
+            title_ar="تم بيع الإعلان",
+            body_ar=f"تم تحديد {horse.title} كمباع.",
+        )
+
+    return horse
+
+
+@app.post(
     "/api/v1/horses/{horse_id}/reopen",
     response_model=HorseResponse,
     tags=["Horses"],
@@ -1899,6 +1998,9 @@ async def reopen_horse_listing(
 
     if horse.owner_id != current_user.id and current_user.role != UserRole.ADMIN:
         raise HTTPException(status_code=403, detail="Not authorized to reopen this listing")
+
+    if horse.deleted_at is not None:
+        raise HTTPException(status_code=400, detail="Deleted listings must be restored before reopening")
 
     if horse.status == "approved":
         payload = HorseResponse.model_validate(horse).model_dump(mode="json")
@@ -2542,7 +2644,11 @@ async def create_offer(
 ):
     # Get the horse
     result = await db.execute(
-        select(Horse).where(Horse.id == horse_id, Horse.status == "approved")
+        select(Horse).where(
+            Horse.id == horse_id,
+            Horse.status == "approved",
+            Horse.deleted_at.is_(None),
+        )
     )
     horse = result.scalar_one_or_none()
     if not horse:

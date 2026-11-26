@@ -24,8 +24,23 @@ from app.schemas import (
     RiderGearImageResponse,
     AdminRejectListingRequest,
 )
+from app.services.listing_lifecycle import (
+    list_admin_listings_page,
+    mark_listing_sold,
+    reopen_sold_listing,
+    restore_deleted_listing,
+    soft_delete_listing,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["RiderGear"])
+
+
+def _rider_gear_load_options():
+    return [
+        selectinload(RiderGearListing.owner).selectinload(User.profile),
+        selectinload(RiderGearListing.category),
+        selectinload(RiderGearListing.images),
+    ]
 
 
 def _format_rider_gear_response(item: RiderGearListing) -> RiderGearResponse:
@@ -108,7 +123,7 @@ async def list_rider_gear(
     if status_filter:
         query = query.where(RiderGearListing.status == status_filter)
     elif not show_all_statuses:
-        query = query.where(RiderGearListing.status == "approved")
+        query = query.where(RiderGearListing.status.in_(["approved", "sold"]))
 
     if owner_id:
         query = query.where(RiderGearListing.owner_id == owner_id)
@@ -167,13 +182,8 @@ async def get_rider_gear(
 ):
     query = (
         select(RiderGearListing)
-        .options(
-            selectinload(RiderGearListing.owner).selectinload(User.profile),
-            selectinload(RiderGearListing.category),
-            selectinload(RiderGearListing.images),
-        )
+        .options(*_rider_gear_load_options())
         .where(RiderGearListing.id == rider_gear_id)
-        .where(RiderGearListing.deleted_at.is_(None))
     )
     result = await db.execute(query)
     item = result.scalar_one_or_none()
@@ -183,7 +193,10 @@ async def get_rider_gear(
     is_owner = current_user and current_user.id == item.owner_id
     is_admin = current_user and current_user.role == UserRole.ADMIN
 
-    if item.status != "approved" and not is_owner and not is_admin:
+    if item.deleted_at is not None and not is_owner and not is_admin:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rider gear listing not found")
+
+    if item.status not in ["approved", "sold"] and not is_owner and not is_admin:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rider gear listing not found")
 
     return _format_rider_gear_response(item)
@@ -331,26 +344,121 @@ async def update_rider_gear(
     return _format_rider_gear_response(updated_item)
 
 
+@router.post("/rider-gear/{rider_gear_id}/mark-sold", response_model=RiderGearResponse, summary="Mark rider gear listing as sold (owner or admin)")
+async def mark_rider_gear_sold(
+    rider_gear_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    item = await mark_listing_sold(
+        db=db,
+        model=RiderGearListing,
+        listing_id=rider_gear_id,
+        owner_attr="owner_id",
+        options=_rider_gear_load_options(),
+        current_user=current_user,
+        not_found_detail="Rider gear listing not found",
+    )
+    return _format_rider_gear_response(item)
+
+
+@router.post("/rider-gear/{rider_gear_id}/reopen", response_model=RiderGearResponse, summary="Reopen a sold rider gear listing (owner or admin)")
+async def reopen_rider_gear(
+    rider_gear_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    item = await reopen_sold_listing(
+        db=db,
+        model=RiderGearListing,
+        listing_id=rider_gear_id,
+        owner_attr="owner_id",
+        options=_rider_gear_load_options(),
+        current_user=current_user,
+        not_found_detail="Rider gear listing not found",
+    )
+    return _format_rider_gear_response(item)
+
+
+@router.post("/rider-gear/{rider_gear_id}/restore", response_model=RiderGearResponse, summary="Restore a soft-deleted rider gear listing (owner or admin)")
+async def restore_rider_gear(
+    rider_gear_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    item = await restore_deleted_listing(
+        db=db,
+        model=RiderGearListing,
+        listing_id=rider_gear_id,
+        owner_attr="owner_id",
+        options=_rider_gear_load_options(),
+        current_user=current_user,
+        not_found_detail="Rider gear listing not found",
+    )
+    return _format_rider_gear_response(item)
+
+
 @router.delete("/rider-gear/{rider_gear_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Soft-delete rider gear listing")
 async def delete_rider_gear(
     rider_gear_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    stmt = select(RiderGearListing).where(RiderGearListing.id == rider_gear_id).where(RiderGearListing.deleted_at.is_(None))
-    item = (await db.execute(stmt)).scalar_one_or_none()
-    if not item:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rider gear listing not found")
-
-    if item.owner_id != current_user.id and current_user.role != UserRole.ADMIN:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to delete this listing")
-
-    item.deleted_at = datetime.now(timezone.utc)
-    await db.commit()
+    await soft_delete_listing(
+        db,
+        RiderGearListing,
+        rider_gear_id,
+        "owner_id",
+        current_user,
+        not_found_detail="Rider gear listing not found",
+    )
     return None
 
 
 # ── Admin Moderation ─────────────────────────────────────────────────────────
+
+
+@router.get("/admin/rider-gear", response_model=RiderGearListResponse, summary="List all non-deleted rider gear listings (Admin)")
+async def admin_list_rider_gear(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+):
+    total, items = await list_admin_listings_page(
+        db,
+        RiderGearListing,
+        _rider_gear_load_options(),
+        status_filter=status_filter,
+        skip=skip,
+        limit=limit,
+    )
+    return RiderGearListResponse(
+        total=total,
+        items=[_format_rider_gear_response(item) for item in items],
+    )
+
+
+@router.get("/admin/rider-gear/deleted", response_model=RiderGearListResponse, summary="List soft-deleted rider gear listings (Admin)")
+async def admin_list_deleted_rider_gear(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+):
+    total, items = await list_admin_listings_page(
+        db,
+        RiderGearListing,
+        _rider_gear_load_options(),
+        deleted_only=True,
+        skip=skip,
+        limit=limit,
+    )
+    return RiderGearListResponse(
+        total=total,
+        items=[_format_rider_gear_response(item) for item in items],
+    )
 
 
 @router.get("/admin/rider-gear/pending", response_model=RiderGearListResponse, summary="List pending rider gear listings (Admin)")
